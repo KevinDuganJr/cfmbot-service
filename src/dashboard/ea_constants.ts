@@ -442,7 +442,7 @@ type CareerRequestInfo = {
   style: string
 }
 
-type SeasonInfo = {
+export type SeasonInfo = {
   isAnnualAwardsPeriodActive: boolean,
   displayWeek: number,
   calendarYear: number,
@@ -641,6 +641,7 @@ export function seasonType(seasonInfo: SeasonInfo) {
       return "Regular Season"
     case 2:
     case 3:
+    case 4:
     case 5:
     case 6:
       return "Post Season"

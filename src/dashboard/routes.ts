@@ -2,7 +2,7 @@ import Router from "@koa/router"
 import Pug from "pug"
 import path from "path"
 import { Next, ParameterizedContext } from "koa"
-import { EA_LOGIN_URL, AUTH_SOURCE, REDIRECT_URL, CLIENT_ID, CLIENT_SECRET, AccountToken, TokenInfo, Entitlements, Persona, MACHINE_KEY, Personas, ENTITLEMENT_TO_VALID_NAMESPACE, NAMESPACES, ENTITLEMENT_TO_SYSTEM, SystemConsole, exportOptions, seasonType, ALL_CONSOLES, ConsoleOverride, CONSOLE_OVERRIDE_TO_ENTITLEMENT_BY_YEAR, CONSOLE_OVERRIDE_TO_VALID_NAMESPACE, GAME_CONFIG, GameYear, ENTITLEMENT_TO_ENTITLEMENT_YEAR, GAME_YEARS_FOR_ENTITLEMENT_YEAR } from "./ea_constants"
+import { EA_LOGIN_URL, AUTH_SOURCE, REDIRECT_URL, CLIENT_ID, CLIENT_SECRET, AccountToken, TokenInfo, Entitlements, Persona, MACHINE_KEY, Personas, ENTITLEMENT_TO_VALID_NAMESPACE, NAMESPACES, ENTITLEMENT_TO_SYSTEM, SystemConsole, exportOptions, seasonType, ALL_CONSOLES, ConsoleOverride, CONSOLE_OVERRIDE_TO_ENTITLEMENT_BY_YEAR, CONSOLE_OVERRIDE_TO_VALID_NAMESPACE, GAME_CONFIG, GameYear, ENTITLEMENT_TO_ENTITLEMENT_YEAR, GAME_YEARS_FOR_ENTITLEMENT_YEAR, SeasonInfo } from "./ea_constants"
 import { BlazeError, ExportContext, ExportDestination, unlinkLeague, ephemeralClientFromToken, exporterForLeague, storeToken, storedTokenClient, EAAccountError, getTask, getPositionInQueue } from "./ea_client"
 import { removeLeague, setLeague } from "../connections/routes"
 import { discordLeagueView } from "../db/view"
@@ -28,6 +28,16 @@ type LinkPersona = { selected_persona: string, access_token: string, discord?: s
 type RequestPersona = Persona & { maddenEntitlement: string, gameYear: GameYear }
 type ConnectLeague = { access_token: string, refresh_token: string, expiry: string, console: SystemConsole, selected_league: string, blaze_id: string, discord?: string, cfmstats_export_code?: string, game_year: GameYear }
 type ConnnectDiscord = { guildId: string, leagueId: number }
+
+function currentWeekLabel(seasonInfo: SeasonInfo): string {
+  for (const week of [seasonInfo.displayWeek, seasonInfo.seasonWeek + 1]) {
+    try {
+      return getMessageForWeek(week)
+    } catch (e) {
+    }
+  }
+  return seasonInfo.weekTitle
+}
 
 async function renderErrorsMiddleware(ctx: ParameterizedContext, next: Next) {
   try {
@@ -408,7 +418,7 @@ router.get("/", async (ctx) => {
   ctx.status = 200
   ctx.body = {
     seasonInfo: seasonInfo,
-    currentWeek: getMessageForWeek(seasonInfo.displayWeek),
+    currentWeek: currentWeekLabel(seasonInfo),
     seasonWeekType: seasonType(seasonInfo),
     lastAdvance: lastAdvance,
     exportStatus: exportStatus,
