@@ -21,19 +21,45 @@ function weekKey(year: number, stage: number, week: number): string {
   return `${year}-${stage}-${week}`
 }
 
-async function getExportedWeeks(leagueId: string): Promise<Set<string>> {
-  const doc = await db.collection("madden_data27").doc(leagueId).get()
-  const exportedWeeks = doc.data()?.autoExportState?.exportedWeeks as string[] | undefined
-  return new Set(exportedWeeks ?? [])
+type AutoExportState = {
+  // completed weeks whose final stats have been exported - never re-exported automatically
+  exportedWeeks: Set<string>,
+  // weeks that were sent while they were the league's *current* week, so downstream sites get
+  // the upcoming matchups (schedule) right after an advance instead of only once the week ends
+  currentWeeksSent: Set<string>
 }
 
-async function markWeeksExported(leagueId: string, keys: string[]): Promise<void> {
+async function getAutoExportState(leagueId: string): Promise<AutoExportState> {
+  const doc = await db.collection("madden_data27").doc(leagueId).get()
+  const state = doc.data()?.autoExportState
+  return {
+    exportedWeeks: new Set((state?.exportedWeeks as string[] | undefined) ?? []),
+    currentWeeksSent: new Set((state?.currentWeeksSent as string[] | undefined) ?? [])
+  }
+}
+
+async function markWeeksExported(leagueId: string, keys: string[], currentWeekKeys: string[] = []): Promise<void> {
   await db.collection("madden_data27").doc(leagueId).set({
     autoExportState: {
-      exportedWeeks: FieldValue.arrayUnion(...keys),
+      ...(keys.length > 0 ? { exportedWeeks: FieldValue.arrayUnion(...keys) } : {}),
+      ...(currentWeekKeys.length > 0 ? { currentWeeksSent: FieldValue.arrayUnion(...currentWeekKeys) } : {}),
       lastExportedAt: FieldValue.serverTimestamp()
     }
   }, { merge: true })
+}
+
+// the league's current week, or undefined in the offseason (no schedule to send). seasonWeekType:
+// 0 preseason, 1 regular season, 2-6 playoffs, 8 offseason. The Pro Bowl (seasonWeek 21) has no
+// games, so during it send the Super Bowl week instead - that matchup is already set by then.
+function currentWeekOf(seasonInfo: { seasonWeekType: number, seasonWeek: number }): { weekIndex: number, stageIndex: number } | undefined {
+  const type = seasonInfo.seasonWeekType
+  if (type < 0 || type > 6) {
+    return undefined
+  }
+  return {
+    stageIndex: type === 0 ? 0 : 1,
+    weekIndex: type !== 0 && seasonInfo.seasonWeek === 21 ? 22 : seasonInfo.seasonWeek
+  }
 }
 
 async function checkLeague(leagueId: string) {
@@ -53,7 +79,7 @@ async function checkLeague(leagueId: string) {
   const stillInPreseason = leagueInfo.careerHubInfo.seasonInfo.seasonWeekType === 0
   const allCompleted = (leagueInfo.availableWeekInfoList ?? [])
     .filter(w => w.gameTotalCount > 0 && w.gamesPlayedCount === w.gameTotalCount)
-  const exportedWeeks = await getExportedWeeks(leagueId)
+  const { exportedWeeks, currentWeeksSent } = await getAutoExportState(leagueId)
   const unreachable = !stillInPreseason
     ? allCompleted.filter(w => w.stageIndex === 0 && !exportedWeeks.has(weekKey(year, w.stageIndex, w.weekIndex)))
     : []
@@ -65,41 +91,53 @@ async function checkLeague(leagueId: string) {
   }
 
   const completedWeeks = allCompleted.filter(w => stillInPreseason || w.stageIndex !== 0)
-  if (completedWeeks.length === 0) {
-    return
-  }
 
   const newlyCompleted = completedWeeks
     .filter(w => !exportedWeeks.has(weekKey(year, w.stageIndex, w.weekIndex)))
     .sort((a, b) => a.stageIndex - b.stageIndex || a.weekIndex - b.weekIndex)
     .slice(0, MAX_WEEKS_PER_CYCLE)
 
-  if (newlyCompleted.length === 0) {
-    return
-  }
-
   const keys = newlyCompleted.map(w => weekKey(year, w.stageIndex, w.weekIndex))
 
-  if (AUTO_EXPORT_LEAGUE_ALLOWLIST && !AUTO_EXPORT_LEAGUE_ALLOWLIST.has(leagueId)) {
-    console.log(`League ${leagueId} has newly completed week(s) (${keys.join(", ")}) but is not in AUTO_EXPORT_LEAGUE_IDS, skipping auto export`)
+  // after an advance, send the new current week too so its schedule (upcoming matchups) lands
+  // right away - independent of whether the previous week was already exported before the
+  // advance. Its stats are still empty at this point; the full week goes out again once completed.
+  const current = currentWeekOf(leagueInfo.careerHubInfo.seasonInfo)
+  const currentKey = current ? weekKey(year, current.stageIndex, current.weekIndex) : undefined
+  const currentPending = currentKey !== undefined && !currentWeeksSent.has(currentKey)
+  // already in this export as a completed week (played out but not advanced yet) - don't send it twice
+  const sendCurrent = currentPending && !keys.includes(currentKey!)
+  const currentKeys = currentPending ? [currentKey!] : []
+
+  if (newlyCompleted.length === 0 && !sendCurrent) {
     return
   }
 
-  console.log(`League ${leagueId} has newly completed week(s), auto exporting: ${keys.join(", ")}`)
+  const allKeys = sendCurrent ? [...keys, `${currentKey} (current)`] : keys
+
+  if (AUTO_EXPORT_LEAGUE_ALLOWLIST && !AUTO_EXPORT_LEAGUE_ALLOWLIST.has(leagueId)) {
+    console.log(`League ${leagueId} has week(s) to export (${allKeys.join(", ")}) but is not in AUTO_EXPORT_LEAGUE_IDS, skipping auto export`)
+    return
+  }
+
+  console.log(`League ${leagueId} auto exporting: ${allKeys.join(", ")}`)
+
+  const weeksToExport = newlyCompleted.map(w => ({ weekIndex: w.weekIndex, stage: w.stageIndex }))
+  if (sendCurrent && current) {
+    weeksToExport.push({ weekIndex: current.weekIndex, stage: current.stageIndex })
+  }
 
   const exporter = exporterForLeague(Number(leagueId), ExportContext.AUTO)
-  const { waitUntilDone } = exporter.exportSpecificWeeks(
-    newlyCompleted.map(w => ({ weekIndex: w.weekIndex, stage: w.stageIndex }))
-  )
+  const { waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport)
   // this runs once per Scheduler invocation, not inside a long-lived loop, so we have to
   // actually wait for the export to finish before this function (and eventually the whole
   // process) returns - otherwise the one-off dyno could exit mid-export. only persist once
   // it succeeds, so a failure just gets retried (weeks stay "not exported") next run.
   try {
     await waitUntilDone
-    await markWeeksExported(leagueId, keys)
+    await markWeeksExported(leagueId, keys, currentKeys)
   } catch (e) {
-    console.error(`Auto export failed for league ${leagueId} (${keys.join(", ")}): ${e}`)
+    console.error(`Auto export failed for league ${leagueId} (${allKeys.join(", ")}): ${e}`)
   }
 }
 
