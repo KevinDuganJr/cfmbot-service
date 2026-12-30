@@ -1,6 +1,6 @@
 import db from "../db/firebase"
 import { FieldValue } from "firebase-admin/firestore"
-import { storedTokenClient, exporterForLeague, ExportContext } from "./ea_client"
+import { storedTokenClient, exporterForLeague, ExportContext, TaskStatus } from "./ea_client"
 
 const MAX_WEEKS_PER_CYCLE = 4
 
@@ -128,14 +128,24 @@ async function checkLeague(leagueId: string) {
   }
 
   const exporter = exporterForLeague(Number(leagueId), ExportContext.AUTO)
-  const { waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport)
+  const { task, waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport)
   // this runs once per Scheduler invocation, not inside a long-lived loop, so we have to
   // actually wait for the export to finish before this function (and eventually the whole
   // process) returns - otherwise the one-off dyno could exit mid-export. only persist once
   // it succeeds, so a failure just gets retried (weeks stay "not exported") next run.
   try {
     await waitUntilDone
-    await markWeeksExported(leagueId, keys, currentKeys)
+    const failedKeys = new Set(task.status.weeklyData
+      .filter(w => w.status === TaskStatus.ERROR)
+      .map(w => weekKey(year, w.stage, w.weekIndex)))
+    if (failedKeys.size > 0) {
+      console.error(`League ${leagueId} failed to export week(s), will retry next run: ${[...failedKeys].join(", ")}`)
+    }
+    const exportedKeys = keys.filter(k => !failedKeys.has(k))
+    const exportedCurrentKeys = currentKeys.filter(k => !failedKeys.has(k))
+    if (exportedKeys.length > 0 || exportedCurrentKeys.length > 0) {
+      await markWeeksExported(leagueId, exportedKeys, exportedCurrentKeys)
+    }
   } catch (e) {
     console.error(`Auto export failed for league ${leagueId} (${allKeys.join(", ")}): ${e}`)
   }
