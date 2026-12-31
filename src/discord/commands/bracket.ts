@@ -337,7 +337,7 @@ async function formatPlayoffBracket(client: DiscordClient, token: string, standi
     // Return base64 encoded image
     const image = canvas.toBuffer('image/png')
     const formData = new FormData()
-    const imageBlob = new Blob([image], { type: 'image/png' })
+    const imageBlob = new Blob([new Uint8Array(image)], { type: 'image/png' })
     const payload = {
       content: "Current Playoff Picture",
       attachments: [
