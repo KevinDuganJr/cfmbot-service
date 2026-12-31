@@ -21,12 +21,17 @@ function weekKey(year: number, stage: number, week: number): string {
   return `${year}-${stage}-${week}`
 }
 
+// how many of a week's games EA reports as played, and how many have player stats available
+type GameCounts = { played: number, stats: number }
+
 type AutoExportState = {
   // completed weeks whose final stats have been exported - never re-exported automatically
   exportedWeeks: Set<string>,
   // weeks that were sent while they were the league's *current* week, so downstream sites get
   // the upcoming matchups (schedule) right after an advance instead of only once the week ends
-  currentWeeksSent: Set<string>
+  currentWeeksSent: Set<string>,
+  // game counts of each week as of its last successful export, to notice newly finished games
+  gameCounts: { [weekKey: string]: GameCounts }
 }
 
 async function getAutoExportState(leagueId: string): Promise<AutoExportState> {
@@ -34,15 +39,17 @@ async function getAutoExportState(leagueId: string): Promise<AutoExportState> {
   const state = doc.data()?.autoExportState
   return {
     exportedWeeks: new Set((state?.exportedWeeks as string[] | undefined) ?? []),
-    currentWeeksSent: new Set((state?.currentWeeksSent as string[] | undefined) ?? [])
+    currentWeeksSent: new Set((state?.currentWeeksSent as string[] | undefined) ?? []),
+    gameCounts: (state?.gameCounts as { [weekKey: string]: GameCounts } | undefined) ?? {}
   }
 }
 
-async function markWeeksExported(leagueId: string, keys: string[], currentWeekKeys: string[] = []): Promise<void> {
+async function markWeeksExported(leagueId: string, keys: string[], currentWeekKeys: string[] = [], gameCounts: { [weekKey: string]: GameCounts } = {}): Promise<void> {
   await db.collection("madden_data27").doc(leagueId).set({
     autoExportState: {
       ...(keys.length > 0 ? { exportedWeeks: FieldValue.arrayUnion(...keys) } : {}),
       ...(currentWeekKeys.length > 0 ? { currentWeeksSent: FieldValue.arrayUnion(...currentWeekKeys) } : {}),
+      ...(Object.keys(gameCounts).length > 0 ? { gameCounts } : {}),
       lastExportedAt: FieldValue.serverTimestamp()
     }
   }, { merge: true })
@@ -79,7 +86,7 @@ async function checkLeague(leagueId: string) {
   const stillInPreseason = leagueInfo.careerHubInfo.seasonInfo.seasonWeekType === 0
   const allCompleted = (leagueInfo.availableWeekInfoList ?? [])
     .filter(w => w.gameTotalCount > 0 && w.gamesPlayedCount === w.gameTotalCount)
-  const { exportedWeeks, currentWeeksSent } = await getAutoExportState(leagueId)
+  const { exportedWeeks, currentWeeksSent, gameCounts } = await getAutoExportState(leagueId)
   const unreachable = !stillInPreseason
     ? allCompleted.filter(w => w.stageIndex === 0 && !exportedWeeks.has(weekKey(year, w.stageIndex, w.weekIndex)))
     : []
@@ -109,26 +116,46 @@ async function checkLeague(leagueId: string) {
   const sendCurrent = currentPending && !keys.includes(currentKey!)
   const currentKeys = currentPending ? [currentKey!] : []
 
-  if (newlyCompleted.length === 0 && !sendCurrent) {
+  // during the week, resend the current week whenever its game counts change so scores, stats and
+  // standings land as games finish. stats are tracked separately in case they lag the final score.
+  const currentInfo = current
+    ? (leagueInfo.availableWeekInfoList ?? []).find(w => w.stageIndex === current.stageIndex && w.weekIndex === current.weekIndex)
+    : undefined
+  const lastCounts = (currentKey ? gameCounts[currentKey] : undefined) ?? { played: 0, stats: 0 }
+  const gamesChanged = currentInfo !== undefined
+    && (currentInfo.gamesPlayedCount !== lastCounts.played || currentInfo.gamesPlayerStatsCount !== lastCounts.stats)
+  if (currentInfo) {
+    console.log(`League ${leagueId} week ${currentKey}: ${currentInfo.gamesPlayedCount}/${currentInfo.gameTotalCount} games played, ${currentInfo.gamesPlayerStatsCount} with stats (last exported: ${lastCounts.played} played, ${lastCounts.stats} with stats)`)
+  }
+  const sendGameUpdate = gamesChanged && !sendCurrent && !keys.includes(currentKey!)
+
+  if (newlyCompleted.length === 0 && !sendCurrent && !sendGameUpdate) {
     return
   }
 
-  const allKeys = sendCurrent ? [...keys, `${currentKey} (current)`] : keys
+  // rosters only go out when a week completes or the league advances, not after every game
+  const skipRosters = newlyCompleted.length === 0 && !sendCurrent
+
+  const allKeys = [
+    ...keys,
+    ...(sendCurrent ? [`${currentKey} (current)`] : []),
+    ...(sendGameUpdate ? [`${currentKey} (game update)`] : [])
+  ]
 
   if (AUTO_EXPORT_LEAGUE_ALLOWLIST && !AUTO_EXPORT_LEAGUE_ALLOWLIST.has(leagueId)) {
     console.log(`League ${leagueId} has week(s) to export (${allKeys.join(", ")}) but is not in AUTO_EXPORT_LEAGUE_IDS, skipping auto export`)
     return
   }
 
-  console.log(`League ${leagueId} auto exporting: ${allKeys.join(", ")}`)
+  console.log(`League ${leagueId} auto exporting${skipRosters ? " without rosters" : ""}: ${allKeys.join(", ")}`)
 
   const weeksToExport = newlyCompleted.map(w => ({ weekIndex: w.weekIndex, stage: w.stageIndex }))
-  if (sendCurrent && current) {
+  if ((sendCurrent || sendGameUpdate) && current) {
     weeksToExport.push({ weekIndex: current.weekIndex, stage: current.stageIndex })
   }
 
   const exporter = exporterForLeague(Number(leagueId), ExportContext.AUTO)
-  const { task, waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport)
+  const { task, waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport, { skipRosters })
   // this runs once per Scheduler invocation, not inside a long-lived loop, so we have to
   // actually wait for the export to finish before this function (and eventually the whole
   // process) returns - otherwise the one-off dyno could exit mid-export. only persist once
@@ -143,8 +170,13 @@ async function checkLeague(leagueId: string) {
     }
     const exportedKeys = keys.filter(k => !failedKeys.has(k))
     const exportedCurrentKeys = currentKeys.filter(k => !failedKeys.has(k))
-    if (exportedKeys.length > 0 || exportedCurrentKeys.length > 0) {
-      await markWeeksExported(leagueId, exportedKeys, exportedCurrentKeys)
+    // counts were read before the export, so a game finishing mid-export is still picked up next run
+    // if team info/standings failed, leave the counts alone so the next run sends a game update again
+    const exportedCounts = gamesChanged && currentInfo && !failedKeys.has(currentKey!) && task.status.leagueInfo !== TaskStatus.ERROR
+      ? { [currentKey!]: { played: currentInfo.gamesPlayedCount, stats: currentInfo.gamesPlayerStatsCount } }
+      : {}
+    if (exportedKeys.length > 0 || exportedCurrentKeys.length > 0 || Object.keys(exportedCounts).length > 0) {
+      await markWeeksExported(leagueId, exportedKeys, exportedCurrentKeys, exportedCounts)
     }
   } catch (e) {
     console.error(`Auto export failed for league ${leagueId} (${allKeys.join(", ")}): ${e}`)

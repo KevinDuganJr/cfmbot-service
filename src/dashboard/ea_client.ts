@@ -518,7 +518,7 @@ enum ExportType {
   SPECIFIC = 3,
   TEAMS = 4
 }
-type ExportRequest = { exportType: ExportType, weeks?: { weekIndex: number, stage: number }[], teamIds?: number[] }
+type ExportRequest = { exportType: ExportType, weeks?: { weekIndex: number, stage: number }[], teamIds?: number[], skipRosters?: boolean }
 
 export enum TaskStatus {
   NOT_STARTED = 0,
@@ -540,7 +540,8 @@ export type ExportResult = { task: ExportJobTask, waitUntilDone: Promise<void> }
 interface MaddenExporter {
   exportCurrentWeek(): ExportResult,
   exportAllWeeks(): ExportResult,
-  exportSpecificWeeks(weeks: { weekIndex: number, stage: number }[]): ExportResult,
+  // skipRosters leaves out rosters and free agents, by far the most expensive part of an export
+  exportSpecificWeeks(weeks: { weekIndex: number, stage: number }[], options?: { skipRosters?: boolean }): ExportResult,
   exportSurroundingWeek(): ExportResult,
   exportTeams(teamIds: number[]): ExportResult
 }
@@ -707,56 +708,10 @@ async function handleExportTask(task: ExportJobTask): Promise<void> {
     task.status.leagueInfo = TaskStatus.ERROR
   }
   task.status.weeklyData = weeksToExport.map(w => ({ ...w, status: TaskStatus.NOT_STARTED }))
-  if (!rosterOnly && destinations.some(e => e.weeklyStats)) {
-    // Process weeks in batches to reduce memory usage on big exports
-    const batchSize = 2;
-    for (let i = 0; i < weeksToExport.length; i += batchSize) {
-
-      const weeklyData = { weeks: [] } as any
-      const weekBatch = weeksToExport.slice(i, i + batchSize);
-      task.status.weeklyData.forEach(w => {
-        if (weekBatch.some(b => w.weekIndex === b.weekIndex && w.stage === b.stage)) {
-          w.status = TaskStatus.STARTED
-        }
-      })
-      const batchDataRequests = [] as Promise<any>[]
-
-      weekBatch.forEach(week => {
-        const stage = toStage(week.stage)
-        const weekData = { weekIndex: week.weekIndex, stage: stage } as WeeklyExportData
-        batchDataRequests.push(client.getPassingStats(leagueId, stage, week.weekIndex).then(s => weekData.passing = s))
-        batchDataRequests.push(client.getSchedules(leagueId, stage, week.weekIndex).then(s => weekData.schedules = s))
-        batchDataRequests.push(client.getTeamStats(leagueId, stage, week.weekIndex).then(s => weekData.teamstats = s))
-        batchDataRequests.push(client.getDefensiveStats(leagueId, stage, week.weekIndex).then(s => weekData.defense = s))
-        batchDataRequests.push(client.getPuntingStats(leagueId, stage, week.weekIndex).then(s => weekData.punting = s))
-        batchDataRequests.push(client.getReceivingStats(leagueId, stage, week.weekIndex).then(s => weekData.receiving = s))
-        batchDataRequests.push(client.getKickingStats(leagueId, stage, week.weekIndex).then(s => weekData.kicking = s))
-        batchDataRequests.push(client.getRushingStats(leagueId, stage, week.weekIndex).then(s => weekData.rushing = s))
-        weeklyData.weeks.push(weekData)
-      })
-
-      // Process this batch and wait for completion before moving to next batch. Isolated so a bad
-      // week doesn't abort the whole task - schedules/team info/standings/rosters still need to go
-      // out even if one week's stats fail; that week can be retried on its own later.
-      try {
-        await Promise.all(batchDataRequests)
-        await exportData(weeklyData as ExportData, contextualExports, `${leagueId}`, client.getSystemConsole())
-        task.status.weeklyData.forEach(w => {
-          if (weekBatch.some(b => w.weekIndex === b.weekIndex && w.stage === b.stage)) {
-            w.status = TaskStatus.FINISHED
-          }
-        })
-      } catch (e) {
-        console.error(`Failed to export week batch ${JSON.stringify(weekBatch)} in league ${leagueId}: ${e}`)
-        task.status.weeklyData.forEach(w => {
-          if (weekBatch.some(b => w.weekIndex === b.weekIndex && w.stage === b.stage)) {
-            w.status = TaskStatus.ERROR
-          }
-        })
-      }
-    }
-  }
-  if (destinations.some(e => e.rosters)) {
+  // rosters go out before weekly stats: CFMStats skips stats for players it doesn't know yet, and its
+  // sync can pick up an export while it's still being sent. weeklyData is already filled in above so
+  // pollers don't see finished rosters with no weeks and take the whole export for done.
+  if (!request.skipRosters && destinations.some(e => e.rosters)) {
     task.status.rosters = TaskStatus.STARTED
     task.status.failedTeams = []
     const fullTeamList = leagueInfo.teamIdInfoList
@@ -818,6 +773,55 @@ async function handleExportTask(task: ExportJobTask): Promise<void> {
     // succeeded. Remaining gaps are informational, carried in failedTeams, not a hard task error:
     // most teams synced fine, so this shouldn't read as "the export failed" to callers/UI.
     task.status.rosters = TaskStatus.FINISHED
+  }
+  if (!rosterOnly && destinations.some(e => e.weeklyStats)) {
+    // Process weeks in batches to reduce memory usage on big exports
+    const batchSize = 2;
+    for (let i = 0; i < weeksToExport.length; i += batchSize) {
+
+      const weeklyData = { weeks: [] } as any
+      const weekBatch = weeksToExport.slice(i, i + batchSize);
+      task.status.weeklyData.forEach(w => {
+        if (weekBatch.some(b => w.weekIndex === b.weekIndex && w.stage === b.stage)) {
+          w.status = TaskStatus.STARTED
+        }
+      })
+      const batchDataRequests = [] as Promise<any>[]
+
+      weekBatch.forEach(week => {
+        const stage = toStage(week.stage)
+        const weekData = { weekIndex: week.weekIndex, stage: stage } as WeeklyExportData
+        batchDataRequests.push(client.getPassingStats(leagueId, stage, week.weekIndex).then(s => weekData.passing = s))
+        batchDataRequests.push(client.getSchedules(leagueId, stage, week.weekIndex).then(s => weekData.schedules = s))
+        batchDataRequests.push(client.getTeamStats(leagueId, stage, week.weekIndex).then(s => weekData.teamstats = s))
+        batchDataRequests.push(client.getDefensiveStats(leagueId, stage, week.weekIndex).then(s => weekData.defense = s))
+        batchDataRequests.push(client.getPuntingStats(leagueId, stage, week.weekIndex).then(s => weekData.punting = s))
+        batchDataRequests.push(client.getReceivingStats(leagueId, stage, week.weekIndex).then(s => weekData.receiving = s))
+        batchDataRequests.push(client.getKickingStats(leagueId, stage, week.weekIndex).then(s => weekData.kicking = s))
+        batchDataRequests.push(client.getRushingStats(leagueId, stage, week.weekIndex).then(s => weekData.rushing = s))
+        weeklyData.weeks.push(weekData)
+      })
+
+      // Process this batch and wait for completion before moving to next batch. Isolated so a bad
+      // week doesn't abort the whole task - schedules/team info/standings/rosters still need to go
+      // out even if one week's stats fail; that week can be retried on its own later.
+      try {
+        await Promise.all(batchDataRequests)
+        await exportData(weeklyData as ExportData, contextualExports, `${leagueId}`, client.getSystemConsole())
+        task.status.weeklyData.forEach(w => {
+          if (weekBatch.some(b => w.weekIndex === b.weekIndex && w.stage === b.stage)) {
+            w.status = TaskStatus.FINISHED
+          }
+        })
+      } catch (e) {
+        console.error(`Failed to export week batch ${JSON.stringify(weekBatch)} in league ${leagueId}: ${e}`)
+        task.status.weeklyData.forEach(w => {
+          if (weekBatch.some(b => w.weekIndex === b.weekIndex && w.stage === b.stage)) {
+            w.status = TaskStatus.ERROR
+          }
+        })
+      }
+    }
   }
   if (!rosterOnly && destinations.some(e => e.extraData)) {
     const {
@@ -892,9 +896,9 @@ export function exporterForLeague(leagueId: number, context: ExportContext): Mad
         { id: taskId, request: { exportType: ExportType.ALL }, leagueId, context, status }
       ))
     },
-    exportSpecificWeeks: function(weeks: { weekIndex: number, stage: number }[]) {
+    exportSpecificWeeks: function(weeks: { weekIndex: number, stage: number }[], options?: { skipRosters?: boolean }) {
       return getOrEnqueueTask(leagueId, (taskId, status) => (
-        { id: taskId, request: { exportType: ExportType.SPECIFIC, weeks }, leagueId, context, status }
+        { id: taskId, request: { exportType: ExportType.SPECIFIC, weeks, skipRosters: options?.skipRosters }, leagueId, context, status }
       ))
     },
     exportTeams: function(teamIds: number[]) {
