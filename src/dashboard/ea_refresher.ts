@@ -30,6 +30,9 @@ type AutoExportState = {
   // weeks that were sent while they were the league's *current* week, so downstream sites get
   // the upcoming matchups (schedule) right after an advance instead of only once the week ends
   currentWeeksSent: Set<string>,
+  // advances whose rosters have been sent. kept apart from the weeks above so that retrying a
+  // week that failed never sends rosters again
+  rostersSentFor: Set<string>,
   // game counts of each week as of its last successful export, to notice newly finished games
   gameCounts: { [weekKey: string]: GameCounts }
 }
@@ -40,6 +43,7 @@ async function getAutoExportState(leagueId: string): Promise<AutoExportState> {
   return {
     exportedWeeks: new Set((state?.exportedWeeks as string[] | undefined) ?? []),
     currentWeeksSent: new Set((state?.currentWeeksSent as string[] | undefined) ?? []),
+    rostersSentFor: new Set((state?.rostersSentFor as string[] | undefined) ?? []),
     gameCounts: (state?.gameCounts as { [weekKey: string]: GameCounts } | undefined) ?? {}
   }
 }
@@ -69,6 +73,32 @@ function currentWeekOf(seasonInfo: { seasonWeekType: number, seasonWeek: number 
   }
 }
 
+async function markRostersSent(leagueId: string, advanceKey: string): Promise<void> {
+  await db.collection("madden_data27").doc(leagueId).set({
+    autoExportState: { rostersSentFor: FieldValue.arrayUnion(advanceKey) }
+  }, { merge: true })
+}
+
+// forget that a week was exported, so the next run sends it again
+async function unmarkWeekExported(leagueId: string, key: string): Promise<void> {
+  await db.collection("madden_data27").doc(leagueId).set({
+    autoExportState: { exportedWeeks: FieldValue.arrayRemove(key) }
+  }, { merge: true })
+}
+
+// the week played before the league's latest advance. undefined when there is none to fetch: the
+// first preseason week, and regular season week 1 (preseason stats are no longer available by then)
+function previousWeekOf(current: { weekIndex: number, stageIndex: number } | undefined): { weekIndex: number, stageIndex: number } | undefined {
+  if (!current) {
+    return { stageIndex: 1, weekIndex: 22 } // offseason, so the Super Bowl
+  }
+  if (current.weekIndex === 0) {
+    return undefined
+  }
+  // 21 is the Pro Bowl, which has no games
+  return { stageIndex: current.stageIndex, weekIndex: current.weekIndex === 22 ? 20 : current.weekIndex - 1 }
+}
+
 async function checkLeague(leagueId: string) {
   console.log(`Checking league ${leagueId}`)
   const client = await storedTokenClient(Number(leagueId))
@@ -86,7 +116,7 @@ async function checkLeague(leagueId: string) {
   const stillInPreseason = leagueInfo.careerHubInfo.seasonInfo.seasonWeekType === 0
   const allCompleted = (leagueInfo.availableWeekInfoList ?? [])
     .filter(w => w.gameTotalCount > 0 && w.gamesPlayedCount === w.gameTotalCount)
-  const { exportedWeeks, currentWeeksSent, gameCounts } = await getAutoExportState(leagueId)
+  const { exportedWeeks, currentWeeksSent, rostersSentFor, gameCounts } = await getAutoExportState(leagueId)
   const unreachable = !stillInPreseason
     ? allCompleted.filter(w => w.stageIndex === 0 && !exportedWeeks.has(weekKey(year, w.stageIndex, w.weekIndex)))
     : []
@@ -129,15 +159,24 @@ async function checkLeague(leagueId: string) {
   }
   const sendGameUpdate = gamesChanged && !sendCurrent && !keys.includes(currentKey!)
 
-  if (newlyCompleted.length === 0 && !sendCurrent && !sendGameUpdate) {
+  // rosters only go out once per advance, never because games or a week finished. currentWeeksSent
+  // is checked too since rosters went out with those weeks before rostersSentFor was tracked.
+  const advanceKey = currentKey ?? `${year}-offseason`
+  const sendRosters = !rostersSentFor.has(advanceKey) && !currentWeeksSent.has(advanceKey)
+
+  // along with the rosters, resend the week that just ended: destinations may have skipped stats of
+  // players signed during that week because they weren't on any roster sent until now
+  const previous = sendRosters ? previousWeekOf(current) : undefined
+  const previousKey = previous ? weekKey(year, previous.stageIndex, previous.weekIndex) : undefined
+  const resendPrevious = previousKey !== undefined && exportedWeeks.has(previousKey)
+
+  if (newlyCompleted.length === 0 && !sendCurrent && !sendGameUpdate && !sendRosters) {
     return
   }
 
-  // rosters only go out when a week completes or the league advances, not after every game
-  const skipRosters = newlyCompleted.length === 0 && !sendCurrent
-
   const allKeys = [
     ...keys,
+    ...(resendPrevious ? [`${previousKey} (resend after advance)`] : []),
     ...(sendCurrent ? [`${currentKey} (current)`] : []),
     ...(sendGameUpdate ? [`${currentKey} (game update)`] : [])
   ]
@@ -147,26 +186,40 @@ async function checkLeague(leagueId: string) {
     return
   }
 
-  console.log(`League ${leagueId} auto exporting${skipRosters ? " without rosters" : ""}: ${allKeys.join(", ")}`)
+  console.log(`League ${leagueId} auto exporting ${sendRosters ? "with" : "without"} rosters: ${allKeys.join(", ")}`)
 
   const weeksToExport = newlyCompleted.map(w => ({ weekIndex: w.weekIndex, stage: w.stageIndex }))
+  if (resendPrevious && previous) {
+    weeksToExport.push({ weekIndex: previous.weekIndex, stage: previous.stageIndex })
+  }
   if ((sendCurrent || sendGameUpdate) && current) {
     weeksToExport.push({ weekIndex: current.weekIndex, stage: current.stageIndex })
   }
 
   const exporter = exporterForLeague(Number(leagueId), ExportContext.AUTO)
-  const { task, waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport, { skipRosters })
+  const { task, waitUntilDone } = exporter.exportSpecificWeeks(weeksToExport, { skipRosters: !sendRosters })
   // this runs once per Scheduler invocation, not inside a long-lived loop, so we have to
   // actually wait for the export to finish before this function (and eventually the whole
   // process) returns - otherwise the one-off dyno could exit mid-export. only persist once
   // it succeeds, so a failure just gets retried (weeks stay "not exported") next run.
   try {
-    await waitUntilDone
+    try {
+      await waitUntilDone
+    } finally {
+      // even if something after the rosters failed, they did go out. NOT_STARTED after a successful
+      // export means no destination wants rosters, which is just as done.
+      if (sendRosters && task.status.rosters !== TaskStatus.ERROR) {
+        await markRostersSent(leagueId, advanceKey)
+      }
+    }
     const failedKeys = new Set(task.status.weeklyData
       .filter(w => w.status === TaskStatus.ERROR)
       .map(w => weekKey(year, w.stage, w.weekIndex)))
     if (failedKeys.size > 0) {
       console.error(`League ${leagueId} failed to export week(s), will retry next run: ${[...failedKeys].join(", ")}`)
+    }
+    if (resendPrevious && failedKeys.has(previousKey!)) {
+      await unmarkWeekExported(leagueId, previousKey!)
     }
     const exportedKeys = keys.filter(k => !failedKeys.has(k))
     const exportedCurrentKeys = currentKeys.filter(k => !failedKeys.has(k))

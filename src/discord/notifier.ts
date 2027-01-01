@@ -139,7 +139,7 @@ function createNotifier(client: DiscordClient, guildId: string, settings: League
       if (ggUsers.length > 0) {
         try {
           const exporter = exporterForLeague(Number(leagueId), ExportContext.AUTO)
-          const { waitUntilDone } = exporter.exportSpecificWeeks([{ weekIndex: week - 1, stage: Stage.SEASON }])
+          const { waitUntilDone } = exporter.exportSpecificWeeks([{ weekIndex: week - 1, stage: Stage.SEASON }], { skipRosters: true })
           await waitUntilDone.catch(e => { throw e })
         } catch (e) {
         }
